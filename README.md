@@ -1,6 +1,6 @@
 # Batch Threshold Encryption Using Partial Fraction Techniques
 
-Protoypical Rust implementation in arkworks of the batch (threshold) encryption schemes in [ePrint 2026/674](https://ia.cr/2026/674).
+Prototypical Rust implementation in arkworks of the batch (threshold) encryption schemes in [ePrint 2026/674](https://ia.cr/2026/674).
 
 This repository implements both the (1) batch encryption and (2) batch encryption with shorter ciphertexts as separate crates. They are generic over arkworks pairing curves.
 
@@ -41,7 +41,7 @@ Rust 1.70+ (2021 edition). All commands run from the repo root; use
 `-p <crate>` to target one member.
 
 ```bash
-cargo test                                                # 56 tests, ~2 s
+cargo test                                                # all workspace tests
 cargo test -p batch_encryption                            # Constructions 1 / 4
 cargo test -p batch_encryption_short                      # Constructions 5 / 6
 cargo test -p be_common                                   # FFT correctness

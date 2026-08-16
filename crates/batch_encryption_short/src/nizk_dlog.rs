@@ -1,6 +1,6 @@
 //! Construction 6: SE-NIZK for the discrete logarithm relation R^DLOG.
 
-use ark_ec::pairing::Pairing;
+use ark_ec::pairing::{Pairing, PairingOutput};
 use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::PrimeField;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
@@ -9,7 +9,7 @@ use ark_std::UniformRand;
 use sha2::{Digest, Sha512};
 
 pub trait TranscriptOracle<E: Pairing> {
-    fn challenge(h: &E::G1Affine, x_prime: &E::G1Affine) -> E::ScalarField;
+    fn challenge(h: &E::G1Affine, y: &PairingOutput<E>, x_prime: &E::G1Affine) -> E::ScalarField;
 }
 
 /// Domain separation tag for the Construction-6 Fiat-Shamir challenge.
@@ -18,27 +18,35 @@ const NIZK_DOMAIN_SEP: &[u8] = b"BatchEncryption-NIZK-Construction6-DLOG";
 pub struct Sha512Oracle;
 
 impl<E: Pairing> TranscriptOracle<E> for Sha512Oracle {
-    fn challenge(h: &E::G1Affine, x_prime: &E::G1Affine) -> E::ScalarField {
+    fn challenge(h: &E::G1Affine, y: &PairingOutput<E>, x_prime: &E::G1Affine) -> E::ScalarField {
         let mut hasher = Sha512::new();
         hasher.update(NIZK_DOMAIN_SEP);
 
         let mut buf = Vec::new();
-        for pt in [h, x_prime] {
-            buf.clear();
-            pt.serialize_compressed(&mut buf)
-                .expect("serialization should not fail");
-            hasher.update(&buf);
-        }
+        h.serialize_compressed(&mut buf)
+            .expect("serialization should not fail");
+        hasher.update(&buf);
+        buf.clear();
+        y.serialize_compressed(&mut buf)
+            .expect("serialization should not fail");
+        hasher.update(&buf);
+        buf.clear();
+        x_prime
+            .serialize_compressed(&mut buf)
+            .expect("serialization should not fail");
+        hasher.update(&buf);
 
         let hash_output = hasher.finalize();
         E::ScalarField::from_le_bytes_mod_order(&hash_output)
     }
 }
 
-/// Statement: a group element `h` in G1 claimed to equal `[w]_1` for some `w` in Fp.
+/// Statement `(h, y)`: `h` is claimed to equal `[w]_1`; `y` is an
+/// unconstrained GT tag that binds the proof to the masked message.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct Statement<E: Pairing> {
     pub h: E::G1Affine,
+    pub y: PairingOutput<E>,
 }
 
 /// Proof: pi = (w_hat, x_prime) in Fp x G1.
@@ -52,7 +60,7 @@ pub struct Proof<E: Pairing> {
 ///
 /// 1. Sample `w' <- Fp`
 /// 2. `x_prime := [w']_1`
-/// 3. `c := H(h, x_prime)`
+/// 3. `c := H(h, y, x_prime)`
 /// 4. `w_hat := w' + c * w`
 /// 5. Output `pi := (w_hat, x_prime)`
 pub fn prove<E: Pairing, H: TranscriptOracle<E>>(
@@ -62,20 +70,20 @@ pub fn prove<E: Pairing, H: TranscriptOracle<E>>(
 ) -> Proof<E> {
     let w_prime = E::ScalarField::rand(rng);
     let x_prime = (E::G1::generator() * w_prime).into_affine();
-    let c = H::challenge(&statement.h, &x_prime);
+    let c = H::challenge(&statement.h, &statement.y, &x_prime);
     let w_hat = w_prime + c * witness;
     Proof { w_hat, x_prime }
 }
 
-/// Verify a proof `pi` for statement `h`.
+/// Verify a proof `pi` for statement `(h, y)`.
 ///
-/// 1. `c := H(h, x_prime)`
+/// 1. `c := H(h, y, x_prime)`
 /// 2. Accept iff `x_prime + c * h == [w_hat]_1`
 pub fn verify<E: Pairing, H: TranscriptOracle<E>>(
     statement: &Statement<E>,
     proof: &Proof<E>,
 ) -> bool {
-    let c = H::challenge(&statement.h, &proof.x_prime);
+    let c = H::challenge(&statement.h, &statement.y, &proof.x_prime);
     let lhs = E::G1::from(proof.x_prime) + statement.h * c;
     let rhs = E::G1::generator() * proof.w_hat;
     lhs == rhs
@@ -102,7 +110,7 @@ pub fn verify_batch<E: Pairing, H: TranscriptOracle<E>>(
     let cs: Vec<E::ScalarField> = statements
         .iter()
         .zip(proofs)
-        .map(|(s, p)| H::challenge(&s.h, &p.x_prime))
+        .map(|(s, p)| H::challenge(&s.h, &s.y, &p.x_prime))
         .collect();
     let gamma_c: Vec<E::ScalarField> = gammas.iter().zip(&cs).map(|(g, c)| *g * c).collect();
 
@@ -127,11 +135,13 @@ mod tests {
 
     type Fr = <E as Pairing>::ScalarField;
     type G1 = <E as Pairing>::G1;
+    type G2 = <E as Pairing>::G2;
 
     fn sample_instance(rng: &mut impl Rng) -> (Statement<E>, Fr) {
         let w = Fr::rand(rng);
         let h = (G1::generator() * w).into_affine();
-        (Statement::<E> { h }, w)
+        let y = E::pairing(G1::generator() * Fr::rand(rng), G2::generator());
+        (Statement::<E> { h, y }, w)
     }
 
     #[test]
@@ -176,6 +186,19 @@ mod tests {
         let proof = prove::<E, Sha512Oracle>(&stmt, &w, rng);
         let bad_stmt = Statement::<E> {
             h: (G1::generator() * Fr::rand(rng)).into_affine(),
+            y: stmt.y,
+        };
+        assert!(!verify::<E, Sha512Oracle>(&bad_stmt, &proof));
+    }
+
+    #[test]
+    fn test_tampered_tag_fails() {
+        let rng = &mut test_rng();
+        let (stmt, w) = sample_instance(rng);
+        let proof = prove::<E, Sha512Oracle>(&stmt, &w, rng);
+        let bad_stmt = Statement::<E> {
+            h: stmt.h,
+            y: stmt.y + E::pairing(G1::generator(), G2::generator()),
         };
         assert!(!verify::<E, Sha512Oracle>(&bad_stmt, &proof));
     }

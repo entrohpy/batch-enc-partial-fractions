@@ -1,6 +1,6 @@
 //! Construction 4: SE-NIZK for the ciphertext relation R_{x0}.
 
-use ark_ec::pairing::Pairing;
+use ark_ec::pairing::{Pairing, PairingOutput};
 use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
 use ark_ff::PrimeField;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
@@ -8,13 +8,15 @@ use ark_std::rand::Rng;
 use ark_std::UniformRand;
 use sha2::{Digest, Sha512};
 
-/// Trait abstracting the random oracle H(x0, x1, x2, x1', x2') -> Fp
-/// used for the Fiat-Shamir challenge in the NIZK.
+/// Trait abstracting the random oracle H(x0, x1, x2, x3, x1', x2') -> Fp
+/// used for the Fiat-Shamir challenge in the NIZK. The unconstrained tag `x3`
+/// binds the proof to the masked-message component of the ciphertext.
 pub trait TranscriptOracle<E: Pairing> {
     fn challenge(
         x0: &E::G1Affine,
         x1: &E::G1Affine,
         x2: &E::G1Affine,
+        x3: &PairingOutput<E>,
         x1_prime: &E::G1Affine,
         x2_prime: &E::G1Affine,
     ) -> E::ScalarField;
@@ -32,6 +34,7 @@ impl<E: Pairing> TranscriptOracle<E> for Sha512Oracle {
         x0: &E::G1Affine,
         x1: &E::G1Affine,
         x2: &E::G1Affine,
+        x3: &PairingOutput<E>,
         x1_prime: &E::G1Affine,
         x2_prime: &E::G1Affine,
     ) -> E::ScalarField {
@@ -39,7 +42,17 @@ impl<E: Pairing> TranscriptOracle<E> for Sha512Oracle {
         hasher.update(NIZK_DOMAIN_SEP);
 
         let mut buf = Vec::new();
-        for pt in [x0, x1, x2, x1_prime, x2_prime] {
+        for pt in [x0, x1, x2] {
+            buf.clear();
+            pt.serialize_compressed(&mut buf)
+                .expect("serialization should not fail");
+            hasher.update(&buf);
+        }
+        buf.clear();
+        x3.serialize_compressed(&mut buf)
+            .expect("serialization should not fail");
+        hasher.update(&buf);
+        for pt in [x1_prime, x2_prime] {
             buf.clear();
             pt.serialize_compressed(&mut buf)
                 .expect("serialization should not fail");
@@ -57,12 +70,14 @@ pub struct NizkParams<E: Pairing> {
     pub x0: E::G1Affine,
 }
 
-/// A statement for the NIZK: x = (x1, x2) in G1^2.
-/// Corresponds to (ct[1], ct[2]) in the batch encryption scheme.
+/// A statement for the NIZK: x = (x1, x2, x3) in G1^2 x GT.
+/// Corresponds to the entire ciphertext (ct[1], ct[2], ct[3]). The relation
+/// constrains x1 and x2; x3 is an unconstrained Fiat-Shamir tag.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct Statement<E: Pairing> {
     pub x1: E::G1Affine,
     pub x2: E::G1Affine,
+    pub x3: PairingOutput<E>,
 }
 
 /// A proof pi = (w_hat, x1_prime, x2_prime) in Zp x G1 x G1.
@@ -77,7 +92,7 @@ pub struct Proof<E: Pairing> {
 ///
 /// 1. Sample w' <- Zp
 /// 2. Compute x1' = [w']_1 and x2' = w' * x0
-/// 3. c = H(x0, x1, x2, x1', x2')
+/// 3. c = H(x0, x1, x2, x3, x1', x2')
 /// 4. w_hat = w' + c * w
 /// 5. Output pi = (w_hat, x1', x2')
 pub fn prove<E: Pairing, H: TranscriptOracle<E>>(
@@ -95,6 +110,7 @@ pub fn prove<E: Pairing, H: TranscriptOracle<E>>(
         &params.x0,
         &statement.x1,
         &statement.x2,
+        &statement.x3,
         &x1_prime,
         &x2_prime,
     );
@@ -108,9 +124,9 @@ pub fn prove<E: Pairing, H: TranscriptOracle<E>>(
     }
 }
 
-/// Verify a proof pi for statement x = (x1, x2).
+/// Verify a proof pi for statement x = (x1, x2, x3).
 ///
-/// 1. c = H(x0, x1, x2, x1', x2')
+/// 1. c = H(x0, x1, x2, x3, x1', x2')
 /// 2. Check: x1' + c * x1 == [w_hat]_1
 /// 3. Check: x2' + c * x2 == w_hat * x0
 pub fn verify<E: Pairing, H: TranscriptOracle<E>>(
@@ -122,6 +138,7 @@ pub fn verify<E: Pairing, H: TranscriptOracle<E>>(
         &params.x0,
         &statement.x1,
         &statement.x2,
+        &statement.x3,
         &proof.x1_prime,
         &proof.x2_prime,
     );
@@ -163,7 +180,7 @@ pub fn verify_batch<E: Pairing, H: TranscriptOracle<E>>(
     let cs: Vec<E::ScalarField> = statements
         .iter()
         .zip(proofs)
-        .map(|(s, p)| H::challenge(&params.x0, &s.x1, &s.x2, &p.x1_prime, &p.x2_prime))
+        .map(|(s, p)| H::challenge(&params.x0, &s.x1, &s.x2, &s.x3, &p.x1_prime, &p.x2_prime))
         .collect();
     let gamma_c: Vec<E::ScalarField> = gammas.iter().zip(&cs).map(|(g, c)| *g * c).collect();
 
@@ -202,6 +219,7 @@ mod tests {
 
     type Fr = <E as Pairing>::ScalarField;
     type G1 = <E as Pairing>::G1;
+    type G2 = <E as Pairing>::G2;
 
     /// Helper to build a valid (params, statement, witness) tuple.
     fn sample_instance(rng: &mut impl Rng) -> (NizkParams<E>, Statement<E>, Fr) {
@@ -212,7 +230,8 @@ mod tests {
         let w = Fr::rand(rng);
         let x1 = (G1::generator() * w).into_affine();
         let x2 = (x0 * w).into_affine();
-        let statement = Statement::<E> { x1, x2 };
+        let x3 = E::pairing(G1::generator() * Fr::rand(rng), G2::generator());
+        let statement = Statement::<E> { x1, x2, x3 };
 
         (params, statement, w)
     }
@@ -259,6 +278,21 @@ mod tests {
         let bad_statement = Statement::<E> {
             x1: statement.x1,
             x2: (G1::generator() * Fr::rand(rng)).into_affine(),
+            x3: statement.x3,
+        };
+        assert!(!verify::<E, Sha256Oracle>(&params, &bad_statement, &proof));
+    }
+
+    #[test]
+    fn test_tampered_tag_fails() {
+        let rng = &mut test_rng();
+        let (params, statement, w) = sample_instance(rng);
+        let proof = prove::<E, Sha256Oracle>(&params, &statement, &w, rng);
+
+        let bad_statement = Statement::<E> {
+            x1: statement.x1,
+            x2: statement.x2,
+            x3: statement.x3 + E::pairing(G1::generator(), G2::generator()),
         };
         assert!(!verify::<E, Sha256Oracle>(&params, &bad_statement, &proof));
     }

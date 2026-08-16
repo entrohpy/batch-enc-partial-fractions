@@ -16,7 +16,11 @@ use batch_encryption_short::nizk_dlog::{
 fn sample_instance<E: Pairing>(rng: &mut impl Rng) -> (Statement<E>, E::ScalarField) {
     let w = E::ScalarField::rand(rng);
     let h = (E::G1::generator() * w).into_affine();
-    (Statement::<E> { h }, w)
+    let y = E::pairing(
+        E::G1::generator() * E::ScalarField::rand(rng),
+        E::G2::generator(),
+    );
+    (Statement::<E> { h, y }, w)
 }
 
 /// Batch sizes used for the verify_batch benchmark.

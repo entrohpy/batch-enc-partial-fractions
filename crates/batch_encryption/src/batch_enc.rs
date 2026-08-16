@@ -7,8 +7,6 @@ use ark_poly::{EvaluationDomain, Radix2EvaluationDomain};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::rand::Rng;
 use ark_std::{One, UniformRand, Zero};
-use rayon::prelude::*;
-
 use crate::nizk::{self, TranscriptOracle};
 use be_common::fft::circulant_mul;
 use be_common::partial_fractions::{get_extra_index, get_omega, partial_fraction_at};
@@ -44,7 +42,7 @@ pub struct DecryptionKey<E: Pairing> {
 /// - ct1 = [r]_1
 /// - ct2 = r · ek_sum
 /// - ct3 = r · [p₀(x)]_T + m
-/// - proof: SE-NIZK proving knowledge of r.
+/// - proof: SE-NIZK proving knowledge of r and binding all three components.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct Ciphertext<E: Pairing> {
     pub ct1: E::G1Affine,
@@ -130,7 +128,11 @@ pub fn encrypt<E: Pairing, H: TranscriptOracle<E>>(
     let ct3 = ek.p0_t * r + m;
 
     let nizk_params = nizk::NizkParams::<E> { x0: ek.ek_sum };
-    let nizk_stmt = nizk::Statement::<E> { x1: ct1, x2: ct2 };
+    let nizk_stmt = nizk::Statement::<E> {
+        x1: ct1,
+        x2: ct2,
+        x3: ct3,
+    };
     let proof = nizk::prove::<E, H>(&nizk_params, &nizk_stmt, &r, rng);
 
     Ciphertext {
@@ -164,6 +166,7 @@ pub fn pre_decrypt<E: Pairing, H: TranscriptOracle<E>>(
         .map(|ct| nizk::Statement::<E> {
             x1: ct.ct1,
             x2: ct.ct2,
+            x3: ct.ct3,
         })
         .collect();
     let proofs: Vec<nizk::Proof<E>> = cts.iter().map(|ct| ct.proof.clone()).collect();
@@ -424,6 +427,7 @@ mod tests {
         let stmt = nizk::Statement::<E> {
             x1: ct.ct1,
             x2: ct.ct2,
+            x3: ct.ct3,
         };
         assert!(nizk::verify::<E, Sha256Oracle>(&params, &stmt, &ct.proof));
     }
@@ -462,6 +466,20 @@ mod tests {
             .map(|_| encrypt::<E, Sha256Oracle>(&out.ek, &PairingOutput::rand(rng), rng))
             .collect();
         cts[0].proof.w_hat += Fr::from(1u64);
+        assert!(pre_decrypt::<E, Sha256Oracle>(&out.sk, &out.ek, &cts, rng).is_none());
+    }
+
+    #[test]
+    fn test_pre_decrypt_rejects_tampered_masked_message() {
+        use crate::nizk::Sha256Oracle;
+        let rng = &mut test_rng();
+        let out = setup::<E>(4, rng);
+        let mut cts: Vec<_> = (0..4)
+            .map(|_| encrypt::<E, Sha256Oracle>(&out.ek, &PairingOutput::rand(rng), rng))
+            .collect();
+
+        cts[0].ct3 += E::pairing(G1::generator(), G2::generator());
+
         assert!(pre_decrypt::<E, Sha256Oracle>(&out.sk, &out.ek, &cts, rng).is_none());
     }
 

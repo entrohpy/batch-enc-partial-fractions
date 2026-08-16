@@ -7,8 +7,6 @@ use ark_poly::{EvaluationDomain, Radix2EvaluationDomain};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::rand::Rng;
 use ark_std::{One, UniformRand, Zero};
-use rayon::prelude::*;
-
 use crate::nizk_dlog::{self, TranscriptOracle};
 use be_common::fft::circulant_mul;
 use be_common::partial_fractions::{get_extra_index, get_omega, partial_fraction_at};
@@ -29,6 +27,9 @@ pub struct SecretKey<E: Pairing> {
 }
 
 /// Public decryption key (the bulk of the setup output).
+///
+/// The vectors are indexed by the maximum setup domain. For an active batch
+/// of size `B <= ell`, decryption selects the nested `B`-point subdomain.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct DecryptionKey<E: Pairing> {
     pub p2_vec: Vec<E::G2Affine>,
@@ -40,7 +41,8 @@ pub struct DecryptionKey<E: Pairing> {
 ///
 /// - `ct1 = [r]_1`.
 /// - `ct2 = r · [p_0(x)]_T + m` in GT.
-/// - `proof`: Construction-6 SE-NIZK proving knowledge of `r`.
+/// - `proof`: Construction-6 SE-NIZK proving knowledge of `r` and binding
+///   both ciphertext components.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct Ciphertext<E: Pairing> {
     pub ct1: E::G1Affine,
@@ -124,7 +126,7 @@ pub fn encrypt<E: Pairing, H: TranscriptOracle<E>>(
     let ct1 = (E::G1::generator() * r).into_affine();
     let ct2 = ek.p0_t * r + m;
 
-    let statement = nizk_dlog::Statement::<E> { h: ct1 };
+    let statement = nizk_dlog::Statement::<E> { h: ct1, y: ct2 };
     let proof = nizk_dlog::prove::<E, H>(&statement, &r, rng);
 
     Ciphertext { ct1, ct2, proof }
@@ -148,7 +150,10 @@ pub fn pre_decrypt<E: Pairing, H: TranscriptOracle<E>>(
     // 1. Batch-verify all NIZK proofs via the randomized-MSM check.
     let statements: Vec<nizk_dlog::Statement<E>> = cts
         .iter()
-        .map(|ct| nizk_dlog::Statement::<E> { h: ct.ct1 })
+        .map(|ct| nizk_dlog::Statement::<E> {
+            h: ct.ct1,
+            y: ct.ct2,
+        })
         .collect();
     let proofs: Vec<nizk_dlog::Proof<E>> = cts.iter().map(|ct| ct.proof.clone()).collect();
     if !nizk_dlog::verify_batch::<E, H>(&statements, &proofs, rng) {
@@ -168,54 +173,76 @@ pub fn pre_decrypt<E: Pairing, H: TranscriptOracle<E>>(
     })
 }
 
-/// Dec(dk, sbk, cts): batch-decrypt all `ell` ciphertexts.
+/// Dec(dk, sbk, cts): batch-decrypt an active batch of `B` ciphertexts.
 ///
-/// Panics if `dk.p2_vec`, `dk.w_vec`, and `cts` lengths disagree.
+/// `setup` fixes a maximum power-of-two batch size `ell`. Any power-of-two
+/// active size `B <= ell` is supported. Ciphertext position `j` then uses the
+/// index `omega_B^j`; nested roots-of-unity domains let decryption select the
+/// matching setup key at position `j * (ell / B)`.
+///
+/// Panics if key-vector lengths disagree or the active batch is not a
+/// supported nested power-of-two subdomain.
 pub fn decrypt<E: Pairing>(
     dk: &DecryptionKey<E>,
     sbk: &PreDecryptionKey<E>,
     cts: &[Ciphertext<E>],
 ) -> Vec<PairingOutput<E>> {
-    let ell = cts.len();
+    let active_len = cts.len();
+    let max_len = dk.p2_vec.len();
     assert_eq!(
-        dk.p2_vec.len(),
-        ell,
-        "dk.p2_vec length must match cts.len()"
+        dk.w_vec.len(),
+        max_len,
+        "dk.p2_vec and dk.w_vec lengths must match"
     );
-    assert_eq!(dk.w_vec.len(), ell, "dk.w_vec length must match cts.len()");
+    assert!(
+        max_len.is_power_of_two(),
+        "setup batch size must be a nonzero power of two"
+    );
+    assert!(
+        active_len.is_power_of_two(),
+        "active batch size must be a nonzero power of two"
+    );
+    assert!(
+        active_len <= max_len,
+        "active batch size must not exceed setup batch size"
+    );
 
-    let domain = Radix2EvaluationDomain::<E::ScalarField>::new(ell)
-        .expect("ell must be a power of two within the field's two-adicity");
+    let key_stride = max_len / active_len;
+    let p2_active: Vec<E::G2Affine> = (0..active_len).map(|j| dk.p2_vec[j * key_stride]).collect();
+    let w_active: Vec<E::G2Affine> = (0..active_len).map(|j| dk.w_vec[j * key_stride]).collect();
+
+    let domain = Radix2EvaluationDomain::<E::ScalarField>::new(active_len)
+        .expect("active batch size must be within the field's two-adicity");
     let omega: E::ScalarField = domain.group_gen();
-    let gamma = get_extra_index::<E::ScalarField>(ell);
+    let gamma = get_extra_index::<E::ScalarField>(max_len);
     let gamma_inv = gamma.inverse().expect("gamma must be invertible");
 
-    let d: Vec<E::ScalarField> = (0..ell)
+    let d: Vec<E::ScalarField> = (0..active_len)
         .map(|r| {
             if r == 0 {
                 E::ScalarField::zero()
             } else {
-                let omega_neg_r = omega.pow([(ell - r) as u64]); // ω^{ell-r} = ω^{-r}
+                let omega_neg_r = omega.pow([(active_len - r) as u64]);
                 (E::ScalarField::one() - omega_neg_r)
                     .inverse()
-                    .expect("1 − ω^{-r} ≠ 0 for r ∈ [1, ell-1]")
+                    .expect("1 − ω^{-r} ≠ 0 for a nonzero active-domain offset")
             }
         })
         .collect();
     let d_hat = domain.fft(&d);
 
-    let tm: Vec<PairingOutput<E>> = (0..ell)
+    let tm: Vec<PairingOutput<E>> = (0..active_len)
         // .into_par_iter()
-        .map(|j| E::pairing(cts[j].ct1, dk.p2_vec[j]))
+        .map(|j| E::pairing(cts[j].ct1, p2_active[j]))
         .collect();
 
     let ct1_proj: Vec<E::G1> = cts.iter().map(|ct| E::G1::from(ct.ct1)).collect();
     let conv_g1: Vec<E::G1> = circulant_mul(&d_hat, &ct1_proj, omega);
     let conv_gt: Vec<PairingOutput<E>> = circulant_mul(&d_hat, &tm, omega);
 
-    let mut omega_pows = Vec::with_capacity(ell);
+    let mut omega_pows = Vec::with_capacity(active_len);
     let mut acc = E::ScalarField::one();
-    for _ in 0..ell {
+    for _ in 0..active_len {
         omega_pows.push(acc);
         acc *= omega;
     }
@@ -223,7 +250,7 @@ pub fn decrypt<E: Pairing>(
     let sbk_proj = E::G1::from(sbk.sbk);
     let p0pg_2_proj = E::G2::from(dk.p0_plus_pg_2);
 
-    (0..ell)
+    (0..active_len)
         // .into_par_iter()
         .map(|j| {
             let omega_j = omega_pows[j];
@@ -232,8 +259,8 @@ pub fn decrypt<E: Pairing>(
 
             let g1_a = cts[j].ct1;
             let g1_b = (sbk_proj + conv_g1[j]).into_affine();
-            let g2_a = (p0pg_2_proj * s2 - E::G2::from(dk.w_vec[j]) * s1).into_affine();
-            let g2_b = (E::G2::from(dk.p2_vec[j]) * s1).into_affine();
+            let g2_a = (p0pg_2_proj * s2 - E::G2::from(w_active[j]) * s1).into_affine();
+            let g2_b = (E::G2::from(p2_active[j]) * s1).into_affine();
 
             let paired = E::multi_pairing([g1_a, g1_b], [g2_a, g2_b]);
             let r_val = paired - conv_gt[j] * s1;
@@ -372,7 +399,10 @@ mod tests {
         let out = setup::<E>(4, rng);
         let m = PairingOutput::<E>::rand(rng);
         let ct = encrypt::<E, Sha512Oracle>(&out.ek, &m, rng);
-        let stmt = nizk_dlog::Statement::<E> { h: ct.ct1 };
+        let stmt = nizk_dlog::Statement::<E> {
+            h: ct.ct1,
+            y: ct.ct2,
+        };
         assert!(nizk_dlog::verify::<E, Sha512Oracle>(&stmt, &ct.proof));
     }
 
@@ -430,6 +460,20 @@ mod tests {
     }
 
     #[test]
+    fn test_pre_decrypt_rejects_tampered_masked_message() {
+        use crate::nizk_dlog::Sha512Oracle;
+        let rng = &mut test_rng();
+        let out = setup::<E>(4, rng);
+        let mut cts: Vec<_> = (0..4)
+            .map(|_| encrypt::<E, Sha512Oracle>(&out.ek, &PairingOutput::rand(rng), rng))
+            .collect();
+
+        cts[1].ct2 += E::pairing(G1::generator(), G2::generator());
+
+        assert!(pre_decrypt::<E, Sha512Oracle>(&out.sk, &cts, rng).is_none());
+    }
+
+    #[test]
     fn test_pre_decrypt_sbk_matches_manual_computation() {
         // sbk = Σ_j (1/(x + ω^j)) · ct_j[1]. We can verify by recomputing
         // directly with sk.
@@ -482,6 +526,25 @@ mod tests {
         assert_eq!(messages, decrypted, "e2e mismatch at ell={ell}");
     }
 
+    fn active_batch_e2e_test(max_len: usize, active_len: usize) {
+        use crate::nizk_dlog::Sha512Oracle;
+        let rng = &mut test_rng();
+        let out = setup::<E>(max_len, rng);
+        let messages: Vec<_> = (0..active_len)
+            .map(|_| PairingOutput::<E>::rand(rng))
+            .collect();
+        let cts: Vec<_> = messages
+            .iter()
+            .map(|m| encrypt::<E, Sha512Oracle>(&out.ek, m, rng))
+            .collect();
+        let sbk = pre_decrypt::<E, Sha512Oracle>(&out.sk, &cts, rng).unwrap();
+        let decrypted = decrypt(&out.dk, &sbk, &cts);
+        assert_eq!(
+            messages, decrypted,
+            "active-batch mismatch for B={active_len}, ell={max_len}"
+        );
+    }
+
     #[test]
     fn test_e2e_ell_1() {
         e2e_test(1);
@@ -497,6 +560,13 @@ mod tests {
     #[test]
     fn test_e2e_ell_8() {
         e2e_test(8);
+    }
+
+    #[test]
+    fn test_e2e_active_batches_with_larger_setup() {
+        for &active_len in &[1usize, 2, 4] {
+            active_batch_e2e_test(8, active_len);
+        }
     }
 
     #[test]

@@ -20,7 +20,11 @@ fn sample_instance<E: Pairing>(rng: &mut impl Rng) -> (NizkParams<E>, Statement<
     let w = E::ScalarField::rand(rng);
     let x1 = (E::G1::generator() * w).into_affine();
     let x2 = (x0 * w).into_affine();
-    let statement = Statement::<E> { x1, x2 };
+    let x3 = E::pairing(
+        E::G1::generator() * E::ScalarField::rand(rng),
+        E::G2::generator(),
+    );
+    let statement = Statement::<E> { x1, x2, x3 };
 
     (params, statement, w)
 }
@@ -75,6 +79,7 @@ fn correctness_wrong_statement<E: Pairing>() {
     let bad_stmt = Statement::<E> {
         x1: stmt.x1,
         x2: (E::G1::generator() * E::ScalarField::rand(rng)).into_affine(),
+        x3: stmt.x3,
     };
     assert!(!verify::<E, Sha256Oracle>(&params, &bad_stmt, &proof));
 }
@@ -109,7 +114,11 @@ fn correctness_multiple_proofs<E: Pairing>() {
         let w = E::ScalarField::rand(rng);
         let x1 = (E::G1::generator() * w).into_affine();
         let x2 = (x0 * w).into_affine();
-        let stmt = Statement::<E> { x1, x2 };
+        let x3 = E::pairing(
+            E::G1::generator() * E::ScalarField::rand(rng),
+            E::G2::generator(),
+        );
+        let stmt = Statement::<E> { x1, x2, x3 };
         let proof = prove::<E, Sha256Oracle>(&params, &stmt, &w, rng);
         assert!(verify::<E, Sha256Oracle>(&params, &stmt, &proof));
     }
